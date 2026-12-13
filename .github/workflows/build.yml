@@ -1,0 +1,183 @@
+name: TCL MT42 (SL8521E) Lightweight TWRP Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      MANIFEST_BRANCH:
+        description: 'TWRP Manifest Dalı (twrp-5.1 en hafif, twrp-7.1 en uyumlu)'
+        required: true
+        default: 'twrp-7.1'
+        type: choice
+        options:
+          - twrp-7.1
+          - twrp-6.0
+          - twrp-5.1
+      DEVICE_TREE_URL:
+        description: 'Device Tree Git URL (Boş bırakılırsa STOCK_RECOVERY_URL ile otomatik üretilir)'
+        required: false
+        default: ''
+        type: string
+      DEVICE_TREE_BRANCH:
+        description: 'Device Tree Dalı (Branch)'
+        required: false
+        default: 'main'
+        type: string
+      STOCK_RECOVERY_URL:
+        description: 'Orijinal stock recovery.img indirme linki (Device tree yoksa otomatik üretir)'
+        required: false
+        default: ''
+        type: string
+      DEVICE_PATH:
+        description: 'Device Tree yolu (Örn: device/tcl/mt42)'
+        required: true
+        default: 'device/tcl/mt42'
+        type: string
+      DEVICE_NAME:
+        description: 'Cihaz kod adı (Örn: mt42)'
+        required: true
+        default: 'mt42'
+        type: string
+      BUILD_TARGET:
+        description: 'Hedef bölüm (recovery veya boot)'
+        required: true
+        default: 'recovery'
+        type: choice
+        options:
+          - recovery
+          - boot
+
+jobs:
+  build-twrp:
+    name: Build Lightweight TWRP for TCL MT42
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: 1. Disk Alanı Aç (Runner Temizliği)
+        run: |
+          echo "=== Başlangıç Disk Durumu ==="
+          df -h
+          sudo rm -rf /usr/share/dotnet \
+                      /usr/local/lib/android \
+                      /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost \
+                      "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get clean
+          echo "=== Temizlik Sonrası Disk Durumu ==="
+          df -h
+
+      - name: 2. Gerekli Paketleri ve Bağımlılıkları Kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick lib32ncurses5-dev lib32z1-dev \
+            libc6-dev-i386 libgl1-mesa-dev liblz4-tool libncurses5 \
+            libncurses5-dev libsdl1.2-dev libssl-dev libtinfo5 \
+            libxml2 libxml2-utils lzop openjdk-8-jdk pngcrush \
+            python2 python3 python3-pip rsync schedtool \
+            squashfs-tools unzip x11proto-core-dev xsltproc zip zlib1g-dev \
+            cpio abootimg
+
+          # Git kimlik ayarları (repo sync için zorunlu)
+          git config --global user.name "TWRP Builder"
+          git config --global user.email "builder@github.com"
+          git config --global color.ui false
+
+          # Google repo aracını kur
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+
+      - name: 3. Minimal TWRP Kaynak Kodunu İndir
+        run: |
+          mkdir -p ~/twrp
+          cd ~/twrp
+          python3 ~/bin/repo init \
+            --depth=1 \
+            -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_omni.git \
+            -b "${{ inputs.MANIFEST_BRANCH }}"
+          python3 ~/bin/repo sync \
+            -c \
+            --force-sync \
+            --no-clone-bundle \
+            --no-tags \
+            -j$(nproc --all)
+
+      - name: 4. Device Tree Hazırla (Klonla veya Stock Recovery'den Üret)
+        run: |
+          cd ~/twrp
+          DEVICE_PATH="${{ inputs.DEVICE_PATH }}"
+          DEVICE_NAME="${{ inputs.DEVICE_NAME }}"
+
+          if [ -n "${{ inputs.DEVICE_TREE_URL }}" ]; then
+            echo "Verilen Device Tree klonlanıyor..."
+            mkdir -p "$(dirname "$DEVICE_PATH")"
+            git clone --depth=1 -b "${{ inputs.DEVICE_TREE_BRANCH }}" "${{ inputs.DEVICE_TREE_URL }}" "$DEVICE_PATH"
+          elif [ -n "${{ inputs.STOCK_RECOVERY_URL }}" ]; then
+            echo "Device Tree verilmedi, twrpdtgen ile stock recovery.img'den üretiliyor..."
+            pip3 install --no-cache-dir twrpdtgen
+            curl -L "${{ inputs.STOCK_RECOVERY_URL }}" -o /tmp/stock_recovery.img
+            python3 -m twrpdtgen /tmp/stock_recovery.img -o /tmp/generated_dt
+            mkdir -p "$(dirname "$DEVICE_PATH")"
+            # twrpdtgen çıktısını hedef klasöre taşı
+            GENERATED_DIR=$(find /tmp/generated_dt -maxdepth 2 -name "BoardConfig.mk" -exec dirname {} \; | head -n 1)
+            if [ -z "$GENERATED_DIR" ]; then
+              echo "HATA: twrpdtgen geçerli bir device tree üretemedi."
+              exit 1
+            fi
+            cp -r "$GENERATED_DIR" "$DEVICE_PATH"
+          else
+            echo "HATA: Hem DEVICE_TREE_URL hem de STOCK_RECOVERY_URL boş bırakılamaz!"
+            exit 1
+          fi
+
+          # TCL MT42 (SL8521E / 240x240 / 4GB eMMC) için hafiflik ve uyumluluk kontrolleri
+          BOARD_CFG="$DEVICE_PATH/BoardConfig.mk"
+          if [ -f "$BOARD_CFG" ]; then
+            echo "" >> "$BOARD_CFG"
+            echo "# TCL MT42 Hafif TWRP Optimizasyonları" >> "$BOARD_CFG"
+            grep -q "TW_THEME" "$BOARD_CFG" || echo "TW_THEME := watch_mdpi" >> "$BOARD_CFG"
+            grep -q "TW_NO_SCREEN_TIMEOUT" "$BOARD_CFG" || echo "TW_NO_SCREEN_TIMEOUT := true" >> "$BOARD_CFG"
+            grep -q "TW_EXCLUDE_SUPERSU" "$BOARD_CFG" || echo "TW_EXCLUDE_SUPERSU := true" >> "$BOARD_CFG"
+            grep -q "TW_EXCLUDE_TWRPAPP" "$BOARD_CFG" || echo "TW_EXCLUDE_TWRPAPP := true" >> "$BOARD_CFG"
+            grep -q "TW_EXTRA_LANGUAGES" "$BOARD_CFG" || echo "TW_EXTRA_LANGUAGES := false" >> "$BOARD_CFG"
+          fi
+
+      - name: 5. TWRP Derle (Compile)
+        run: |
+          # Android 5.1 / 6.0 / 7.1 derlemesi için varsayılan python'u python2 yap
+          sudo ln -sf /usr/bin/python2 /usr/bin/python
+
+          cd ~/twrp
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+          export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64
+
+          source build/envsetup.sh
+          lunch "omni_${{ inputs.DEVICE_NAME }}-eng"
+          mka -j$(nproc --all) "${{ inputs.BUILD_TARGET }}image"
+
+      - name: 6. Çıktıyı Paketle ve Kontrol Et
+        id: package
+        run: |
+          OUT_DIR=~/twrp/out/target/product/${{ inputs.DEVICE_NAME }}
+          mkdir -p ~/output
+          TARGET_IMG="${OUT_DIR}/${{ inputs.BUILD_TARGET }}.img"
+
+          if [ ! -f "$TARGET_IMG" ]; then
+            echo "HATA: ${TARGET_IMG} bulunamadı!"
+            ls -la "$OUT_DIR" || true
+            exit 1
+          fi
+
+          cp "$TARGET_IMG" ~/output/twrp-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}.img
+          ls -lh ~/output/
+
+      - name: 7. Derlenen Recovery İmajını Yükle (Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TWRP-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}
+          path: ~/output/*.img
+          retention-days: 14
