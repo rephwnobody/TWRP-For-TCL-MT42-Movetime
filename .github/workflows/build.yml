@@ -13,7 +13,7 @@ on:
           - twrp-6.0
           - twrp-5.1
       DEVICE_TREE_URL:
-        description: 'Device Tree Git URL (Boş bırakılırsa STOCK_RECOVERY_URL ile otomatik üretilir)'
+        description: 'Device Tree Git URL (Opsiyonel - boşsa dahili SL8521E şablonu kullanılır)'
         required: false
         default: ''
         type: string
@@ -23,7 +23,7 @@ on:
         default: 'main'
         type: string
       STOCK_RECOVERY_URL:
-        description: 'Orijinal stock recovery.img indirme linki (Device tree yoksa otomatik üretir)'
+        description: 'Orijinal stock recovery.img linki (Opsiyonel - twrpdtgen için)'
         required: false
         default: ''
         type: string
@@ -79,12 +79,10 @@ jobs:
             squashfs-tools unzip x11proto-core-dev xsltproc zip zlib1g-dev \
             cpio abootimg
 
-          # Git kimlik ayarları (repo sync için zorunlu)
           git config --global user.name "TWRP Builder"
           git config --global user.email "builder@github.com"
           git config --global color.ui false
 
-          # Google repo aracını kur
           mkdir -p ~/bin
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
@@ -105,7 +103,7 @@ jobs:
             --no-tags \
             -j$(nproc --all)
 
-      - name: 4. Device Tree Hazırla (Klonla veya Stock Recovery'den Üret)
+      - name: 4. Device Tree Hazırla (URL / Stock Recovery / Dahili SL8521E Şablonu)
         run: |
           cd ~/twrp
           DEVICE_PATH="${{ inputs.DEVICE_PATH }}"
@@ -115,39 +113,98 @@ jobs:
             echo "Verilen Device Tree klonlanıyor..."
             mkdir -p "$(dirname "$DEVICE_PATH")"
             git clone --depth=1 -b "${{ inputs.DEVICE_TREE_BRANCH }}" "${{ inputs.DEVICE_TREE_URL }}" "$DEVICE_PATH"
+
           elif [ -n "${{ inputs.STOCK_RECOVERY_URL }}" ]; then
-            echo "Device Tree verilmedi, twrpdtgen ile stock recovery.img'den üretiliyor..."
+            echo "twrpdtgen ile stock recovery.img'den Device Tree üretiliyor..."
             pip3 install --no-cache-dir twrpdtgen
             curl -L "${{ inputs.STOCK_RECOVERY_URL }}" -o /tmp/stock_recovery.img
             python3 -m twrpdtgen /tmp/stock_recovery.img -o /tmp/generated_dt
             mkdir -p "$(dirname "$DEVICE_PATH")"
-            # twrpdtgen çıktısını hedef klasöre taşı
             GENERATED_DIR=$(find /tmp/generated_dt -maxdepth 2 -name "BoardConfig.mk" -exec dirname {} \; | head -n 1)
             if [ -z "$GENERATED_DIR" ]; then
               echo "HATA: twrpdtgen geçerli bir device tree üretemedi."
               exit 1
             fi
             cp -r "$GENERATED_DIR" "$DEVICE_PATH"
+
           else
-            echo "HATA: Hem DEVICE_TREE_URL hem de STOCK_RECOVERY_URL boş bırakılamaz!"
-            exit 1
+            echo "URL girilmedi: TCL MT42 (SL8521E) için dahili hafif Device Tree oluşturuluyor..."
+            mkdir -p "$DEVICE_PATH"
+
+            cat << 'EOF' > "$DEVICE_PATH/AndroidProducts.mk"
+          PRODUCT_MAKEFILES := \
+              $(LOCAL_DIR)/omni_DEVICE_NAME_PLACEHOLDER.mk
+          EOF
+            sed -i "s/DEVICE_NAME_PLACEHOLDER/${DEVICE_NAME}/g" "$DEVICE_PATH/AndroidProducts.mk"
+
+            cat << 'EOF' > "$DEVICE_PATH/omni_${DEVICE_NAME}.mk"
+          $(call inherit-product-if-exists, $(SRC_TARGET_DIR)/product/embedded.mk)
+          $(call inherit-product-if-exists, $(SRC_TARGET_DIR)/product/full_base.mk)
+
+          PRODUCT_DEVICE := DEVICE_NAME_PLACEHOLDER
+          PRODUCT_NAME := omni_DEVICE_NAME_PLACEHOLDER
+          PRODUCT_BRAND := TCL
+          PRODUCT_MODEL := MOVETIME MT42
+          PRODUCT_MANUFACTURER := TCL
+          EOF
+            sed -i "s/DEVICE_NAME_PLACEHOLDER/${DEVICE_NAME}/g" "$DEVICE_PATH/omni_${DEVICE_NAME}.mk"
+
+            cat << 'EOF' > "$DEVICE_PATH/recovery.fstab"
+          /boot       emmc  /dev/block/bootdevice/by-name/boot
+          /recovery   emmc  /dev/block/bootdevice/by-name/recovery
+          /system     ext4  /dev/block/bootdevice/by-name/system
+          /cache      ext4  /dev/block/bootdevice/by-name/cache
+          /data       ext4  /dev/block/bootdevice/by-name/userdata
+          EOF
+
+            # Placeholder kernel (gerçek cihaza kurarken stock recovery içindeki kernel ile değiştirilmelidir)
+            dd if=/dev/zero of="$DEVICE_PATH/kernel" bs=1024 count=64
+
+            cat << 'EOF' > "$DEVICE_PATH/BoardConfig.mk"
+          TARGET_ARCH := arm
+          TARGET_ARCH_VARIANT := armv7-a-neon
+          TARGET_CPU_ABI := armeabi-v7a
+          TARGET_CPU_ABI2 := armeabi
+          TARGET_CPU_VARIANT := cortex-a53
+          TARGET_BOARD_PLATFORM := sc8830
+
+          BOARD_KERNEL_BASE := 0x00000000
+          BOARD_KERNEL_PAGESIZE := 2048
+          BOARD_RAMDISK_OFFSET := 0x01000000
+          BOARD_TAGS_OFFSET := 0x00000100
+          BOARD_MKBOOTIMG_ARGS := --ramdisk_offset $(BOARD_RAMDISK_OFFSET) --tags_offset $(BOARD_TAGS_OFFSET)
+          TARGET_PREBUILT_KERNEL := DEVICE_PATH_PLACEHOLDER/kernel
+          TARGET_RECOVERY_FSTAB := DEVICE_PATH_PLACEHOLDER/recovery.fstab
+
+          BOARD_BOOTIMAGE_PARTITION_SIZE := 16777216
+          BOARD_RECOVERYIMAGE_PARTITION_SIZE := 16777216
+          BOARD_SYSTEMIMAGE_PARTITION_SIZE := 805306368
+          BOARD_USERDATAIMAGE_PARTITION_SIZE := 2147483648
+          BOARD_FLASH_BLOCK_SIZE := 131072
+
+          TARGET_USERIMAGES_USE_EXT4 := true
+          TARGET_USERIMAGES_USE_F2FS := true
+          EOF
+            sed -i "s|DEVICE_PATH_PLACEHOLDER|${DEVICE_PATH}|g" "$DEVICE_PATH/BoardConfig.mk"
           fi
 
-          # TCL MT42 (SL8521E / 240x240 / 4GB eMMC) için hafiflik ve uyumluluk kontrolleri
+          # TCL MT42 (SL8521E / 240x240 / 4GB eMMC) için hafiflik ve uyumluluk ayarları
           BOARD_CFG="$DEVICE_PATH/BoardConfig.mk"
           if [ -f "$BOARD_CFG" ]; then
             echo "" >> "$BOARD_CFG"
             echo "# TCL MT42 Hafif TWRP Optimizasyonları" >> "$BOARD_CFG"
             grep -q "TW_THEME" "$BOARD_CFG" || echo "TW_THEME := watch_mdpi" >> "$BOARD_CFG"
+            grep -q "RECOVERY_SDCARD_ON_DATA" "$BOARD_CFG" || echo "RECOVERY_SDCARD_ON_DATA := true" >> "$BOARD_CFG"
+            grep -q "BOARD_HAS_NO_REAL_SDCARD" "$BOARD_CFG" || echo "BOARD_HAS_NO_REAL_SDCARD := true" >> "$BOARD_CFG"
             grep -q "TW_NO_SCREEN_TIMEOUT" "$BOARD_CFG" || echo "TW_NO_SCREEN_TIMEOUT := true" >> "$BOARD_CFG"
             grep -q "TW_EXCLUDE_SUPERSU" "$BOARD_CFG" || echo "TW_EXCLUDE_SUPERSU := true" >> "$BOARD_CFG"
             grep -q "TW_EXCLUDE_TWRPAPP" "$BOARD_CFG" || echo "TW_EXCLUDE_TWRPAPP := true" >> "$BOARD_CFG"
             grep -q "TW_EXTRA_LANGUAGES" "$BOARD_CFG" || echo "TW_EXTRA_LANGUAGES := false" >> "$BOARD_CFG"
+            grep -q "TW_NO_EXFAT" "$BOARD_CFG" || echo "TW_NO_EXFAT := true" >> "$BOARD_CFG"
           fi
 
       - name: 5. TWRP Derle (Compile)
         run: |
-          # Android 5.1 / 6.0 / 7.1 derlemesi için varsayılan python'u python2 yap
           sudo ln -sf /usr/bin/python2 /usr/bin/python
 
           cd ~/twrp
@@ -173,6 +230,9 @@ jobs:
           fi
 
           cp "$TARGET_IMG" ~/output/twrp-${{ inputs.DEVICE_NAME }}-${{ inputs.MANIFEST_BRANCH }}.img
+          if [ -f "${OUT_DIR}/ramdisk-recovery.img" ]; then
+            cp "${OUT_DIR}/ramdisk-recovery.img" ~/output/ramdisk-recovery-${{ inputs.DEVICE_NAME }}.img
+          fi
           ls -lh ~/output/
 
       - name: 7. Derlenen Recovery İmajını Yükle (Artifact)
